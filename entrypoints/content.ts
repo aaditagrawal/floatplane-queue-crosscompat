@@ -1,4 +1,5 @@
 import "../assets/content-styles.css";
+import { addVideo, moveVideo, postId, removeVideo, restoreQueue, type Video } from "../lib/queue";
 
 export default defineContentScript({
   matches: ["*://*.floatplane.com/*"],
@@ -6,28 +7,7 @@ export default defineContentScript({
   cssInjectionMode: "ui",
 
   async main() {
-    // Types
-    interface Video {
-      id: string;
-      title: string;
-      url: string;
-      thumbnail: string;
-      duration: string;
-      subchannel?: string;
-    }
-
-    interface QueueState {
-      queue: Video[];
-      currentIndex: number;
-      contextValid: boolean;
-    }
-
-    // State
-    const STATE: QueueState = {
-      queue: [],
-      currentIndex: -1,
-      contextValid: true,
-    };
+    const STATE = { ...restoreQueue([], -1), contextValid: true };
 
     // --- Storage ---
     const loadQueue = async (autoplay = true): Promise<void> => {
@@ -38,8 +18,13 @@ export default defineContentScript({
         // `saveQueue` below, but storage survives extension upgrades.
         const storedQueue = result.fp_queue;
         const storedIndex = result.fp_queue_index;
-        STATE.queue = Array.isArray(storedQueue) ? storedQueue : [];
-        STATE.currentIndex = Number.isInteger(storedIndex) ? Number(storedIndex) : -1;
+        Object.assign(
+          STATE,
+          restoreQueue(
+            Array.isArray(storedQueue) ? storedQueue : [],
+            Number.isInteger(storedIndex) ? Number(storedIndex) : -1,
+          ),
+        );
         updateContainerVisibility();
         renderQueue();
         checkAutoAdd();
@@ -82,36 +67,17 @@ export default defineContentScript({
     }
 
     const addToQueue = (video: Video, options: AddToQueueOptions = {}): void => {
-      const existingIndex = STATE.queue.findIndex((v) => v.id === video.id);
-
-      if (existingIndex !== -1) {
-        if (options.setAsCurrent) {
-          STATE.currentIndex = existingIndex;
-          saveQueue();
-          if (!options.silent) showNotification(`Now Playing: ${video.title}`);
-        } else {
-          if (!options.silent) showNotification("Already in Queue");
-        }
-      } else {
-        STATE.queue.push(video);
-        if (options.setAsCurrent) {
-          STATE.currentIndex = STATE.queue.length - 1;
-        }
-        saveQueue();
-        updateContainerVisibility();
-        if (!options.silent) showNotification(`Added to Queue: ${video.title}`);
-      }
+      const added = addVideo(STATE, video, !!options.setAsCurrent);
+      if (added || options.setAsCurrent) saveQueue();
+      if (added) updateContainerVisibility();
+      if (options.silent) return;
+      if (added) showNotification(`Added to Queue: ${video.title}`);
+      else if (options.setAsCurrent) showNotification(`Now Playing: ${video.title}`);
+      else showNotification("Already in Queue");
     };
 
     const removeFromQueue = (index: number): void => {
-      STATE.queue.splice(index, 1);
-      // Adjust currentIndex if needed
-      if (STATE.currentIndex >= index && STATE.currentIndex > 0) {
-        STATE.currentIndex--;
-      }
-      if (STATE.currentIndex >= STATE.queue.length) {
-        STATE.currentIndex = STATE.queue.length - 1;
-      }
+      removeVideo(STATE, index);
       saveQueue();
     };
 
@@ -233,21 +199,7 @@ export default defineContentScript({
         item.ondrop = (e) => {
           e.preventDefault();
           const fromIndex = parseInt(e.dataTransfer?.getData("text/plain") || "0");
-          const toIndex = index;
-          if (fromIndex !== toIndex) {
-            const movedItem = STATE.queue.splice(fromIndex, 1)[0];
-            if (!movedItem) return;
-            STATE.queue.splice(toIndex, 0, movedItem);
-            // Update currentIndex if affected
-            if (STATE.currentIndex === fromIndex) {
-              STATE.currentIndex = toIndex;
-            } else if (fromIndex < STATE.currentIndex && toIndex >= STATE.currentIndex) {
-              STATE.currentIndex--;
-            } else if (fromIndex > STATE.currentIndex && toIndex <= STATE.currentIndex) {
-              STATE.currentIndex++;
-            }
-            saveQueue();
-          }
+          if (moveVideo(STATE, fromIndex, index)) saveQueue();
         };
 
         const rank = index + 1;
@@ -339,7 +291,7 @@ export default defineContentScript({
     // --- Injection Logic ---
     const extractVideoInfo = (anchor: HTMLAnchorElement, container: Element): Video => {
       const url = anchor.href;
-      const id = url.split("/post/")[1] ?? "";
+      const id = postId(url);
 
       let thumbnail = "";
       const img = container.querySelector("img");
@@ -417,7 +369,7 @@ export default defineContentScript({
       const processedIds = new Set<string>();
 
       links.forEach((anchor) => {
-        const videoId = anchor.href.split("/post/")[1];
+        const videoId = postId(anchor.href);
         if (!videoId || processedIds.has(videoId)) return;
 
         const hasImage =
