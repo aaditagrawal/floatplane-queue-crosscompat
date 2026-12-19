@@ -1,63 +1,60 @@
 import "../assets/content-styles.css";
+import { addVideo, moveVideo, postId, removeVideo, restoreQueue, type Video } from "../lib/queue";
 
 export default defineContentScript({
   matches: ["*://*.floatplane.com/*"],
   runAt: "document_end",
-  cssInjectionMode: "ui",
 
   async main() {
-    // Types
-    interface Video {
-      id: string;
-      title: string;
-      url: string;
-      thumbnail: string;
-      duration: string;
-      subchannel?: string;
-    }
-
-    interface QueueState {
-      queue: Video[];
-      currentIndex: number;
-      contextValid: boolean;
-    }
-
-    // State
-    const STATE: QueueState = {
-      queue: [],
-      currentIndex: -1,
-      contextValid: true,
-    };
+    const STATE = { ...restoreQueue([], -1), contextValid: true };
+    let revision = 0;
 
     // --- Storage ---
-    const loadQueue = async (autoplay = true): Promise<void> => {
+    const loadQueue = async (autoplay = true): Promise<boolean> => {
+      const start = revision;
       try {
         const result = await browser.storage.local.get(["fp_queue", "fp_queue_index"]);
+        if (!STATE.contextValid || start !== revision) return false;
         // `browser.storage.local.get` hands back `unknown` values, so check the
         // shape here rather than trusting it. Both keys are written only by
         // `saveQueue` below, but storage survives extension upgrades.
         const storedQueue = result.fp_queue;
         const storedIndex = result.fp_queue_index;
-        STATE.queue = Array.isArray(storedQueue) ? storedQueue : [];
-        STATE.currentIndex = Number.isInteger(storedIndex) ? Number(storedIndex) : -1;
+        Object.assign(
+          STATE,
+          restoreQueue(
+            Array.isArray(storedQueue) ? storedQueue : [],
+            Number.isInteger(storedIndex) ? Number(storedIndex) : -1,
+          ),
+        );
+        if (!autoplay) {
+          // Refresh the cursor from the actual post, without adding a removed video back.
+          const id = postId(window.location.pathname);
+          STATE.currentIndex = STATE.queue.findIndex((video) => video.id === id);
+        }
         updateContainerVisibility();
         renderQueue();
-        checkAutoAdd();
-        if (autoplay) tryAutoPlayVideo();
+        if (autoplay) {
+          checkAutoAdd();
+          tryAutoPlayVideo();
+        }
+        return true;
       } catch {
         STATE.contextValid = false;
-        // Silent - extension was reloaded, user should refresh
+        return false;
       }
     };
 
     const saveQueue = async (): Promise<void> => {
+      revision++;
+      // Retire old row handlers before another click can use their indices.
+      updateContainerVisibility();
+      renderQueue();
       try {
         await browser.storage.local.set({
           fp_queue: STATE.queue,
           fp_queue_index: STATE.currentIndex,
         });
-        updateContainerVisibility();
-        renderQueue();
       } catch {
         STATE.contextValid = false;
         // Silent - extension was reloaded, user should refresh
@@ -82,36 +79,16 @@ export default defineContentScript({
     }
 
     const addToQueue = (video: Video, options: AddToQueueOptions = {}): void => {
-      const existingIndex = STATE.queue.findIndex((v) => v.id === video.id);
-
-      if (existingIndex !== -1) {
-        if (options.setAsCurrent) {
-          STATE.currentIndex = existingIndex;
-          saveQueue();
-          if (!options.silent) showNotification(`Now Playing: ${video.title}`);
-        } else {
-          if (!options.silent) showNotification("Already in Queue");
-        }
-      } else {
-        STATE.queue.push(video);
-        if (options.setAsCurrent) {
-          STATE.currentIndex = STATE.queue.length - 1;
-        }
-        saveQueue();
-        updateContainerVisibility();
-        if (!options.silent) showNotification(`Added to Queue: ${video.title}`);
-      }
+      const added = addVideo(STATE, video, !!options.setAsCurrent);
+      if (added || options.setAsCurrent) saveQueue();
+      if (options.silent) return;
+      if (added) showNotification(`Added to Queue: ${video.title}`);
+      else if (options.setAsCurrent) showNotification(`Now Playing: ${video.title}`);
+      else showNotification("Already in Queue");
     };
 
     const removeFromQueue = (index: number): void => {
-      STATE.queue.splice(index, 1);
-      // Adjust currentIndex if needed
-      if (STATE.currentIndex >= index && STATE.currentIndex > 0) {
-        STATE.currentIndex--;
-      }
-      if (STATE.currentIndex >= STATE.queue.length) {
-        STATE.currentIndex = STATE.queue.length - 1;
-      }
+      removeVideo(STATE, index);
       saveQueue();
     };
 
@@ -211,6 +188,7 @@ export default defineContentScript({
       const list = document.getElementById("fp-queue-list");
       if (!list) return;
 
+      let dragSource = -1;
       list.innerHTML = "";
       STATE.queue.forEach((video, index) => {
         const isCurrent = index === STATE.currentIndex;
@@ -219,35 +197,24 @@ export default defineContentScript({
         item.draggable = true;
 
         item.ondragstart = (e) => {
-          e.dataTransfer?.setData("text/plain", index.toString());
+          dragSource = index;
+          e.dataTransfer?.setData("text/plain", video.url);
           if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
           item.classList.add("dragging");
         };
         item.ondragend = () => {
+          dragSource = -1;
           item.classList.remove("dragging");
         };
         item.ondragover = (e) => {
+          if (dragSource === -1) return;
           e.preventDefault();
           if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
         };
         item.ondrop = (e) => {
           e.preventDefault();
-          const fromIndex = parseInt(e.dataTransfer?.getData("text/plain") || "0");
-          const toIndex = index;
-          if (fromIndex !== toIndex) {
-            const movedItem = STATE.queue.splice(fromIndex, 1)[0];
-            if (!movedItem) return;
-            STATE.queue.splice(toIndex, 0, movedItem);
-            // Update currentIndex if affected
-            if (STATE.currentIndex === fromIndex) {
-              STATE.currentIndex = toIndex;
-            } else if (fromIndex < STATE.currentIndex && toIndex >= STATE.currentIndex) {
-              STATE.currentIndex--;
-            } else if (fromIndex > STATE.currentIndex && toIndex <= STATE.currentIndex) {
-              STATE.currentIndex++;
-            }
-            saveQueue();
-          }
+          if (moveVideo(STATE, dragSource, index)) saveQueue();
+          dragSource = -1;
         };
 
         const rank = index + 1;
@@ -291,13 +258,20 @@ export default defineContentScript({
     };
 
     // --- Auto-Add Feature ---
+    const isActivePage = (path: string, queue: Video[]) =>
+      STATE.contextValid &&
+      window.location.pathname === path &&
+      STATE.queue === queue &&
+      queue.length > 0;
+
     const checkAutoAdd = (): void => {
       if (STATE.queue.length === 0) return;
 
       const path = window.location.pathname;
       if (!path.startsWith("/post/")) return;
 
-      const id = path.slice("/post/".length);
+      const id = postId(path);
+      if (!id) return;
 
       const existingIdx = STATE.queue.findIndex((v) => v.id === id);
       if (existingIdx !== -1) {
@@ -308,7 +282,9 @@ export default defineContentScript({
         return;
       }
 
+      const queue = STATE.queue;
       const attemptAdd = (retries = 3): void => {
+        if (!isActivePage(path, queue)) return;
         const titleEl = document.querySelector("h1");
         const title = titleEl?.innerText || document.title;
 
@@ -339,7 +315,7 @@ export default defineContentScript({
     // --- Injection Logic ---
     const extractVideoInfo = (anchor: HTMLAnchorElement, container: Element): Video => {
       const url = anchor.href;
-      const id = url.split("/post/")[1] ?? "";
+      const id = postId(url);
 
       let thumbnail = "";
       const img = container.querySelector("img");
@@ -417,7 +393,7 @@ export default defineContentScript({
       const processedIds = new Set<string>();
 
       links.forEach((anchor) => {
-        const videoId = anchor.href.split("/post/")[1];
+        const videoId = postId(anchor.href);
         if (!videoId || processedIds.has(videoId)) return;
 
         const hasImage =
@@ -523,24 +499,36 @@ export default defineContentScript({
 
       video.dataset.fpQueueAutoplay = "true";
 
-      video.addEventListener("ended", () => {
-        if (!STATE.contextValid) return;
-        console.log("Video ended.");
-        loadQueue(false).then(() => {
-          const nextIndex = STATE.currentIndex + 1;
-          const nextVideo = STATE.queue[nextIndex];
-          if (nextVideo) {
-            console.log("Autoplaying next:", nextVideo.title);
-            showNotification(`Up Next: ${nextVideo.title}`);
-            setTimeout(() => {
-              STATE.currentIndex = nextIndex;
-              saveQueue();
-              window.location.href = nextVideo.url;
-            }, 1500);
-          } else {
-            showNotification("Queue complete!");
-          }
-        });
+      video.addEventListener("ended", async () => {
+        const path = window.location.pathname;
+        if (
+          !STATE.contextValid ||
+          !path.startsWith("/post/") ||
+          document.querySelector("video") !== video
+        )
+          return;
+        const start = ++revision;
+        const stillEnded = () =>
+          STATE.contextValid &&
+          start === revision &&
+          video.ended &&
+          window.location.pathname === path &&
+          document.querySelector("video") === video;
+        if (!(await loadQueue(false)) || !stillEnded() || STATE.currentIndex < 0) return;
+
+        const nextVideo = STATE.queue[STATE.currentIndex + 1];
+        if (!nextVideo) {
+          showNotification("Queue complete!");
+          return;
+        }
+        showNotification(`Up Next: ${nextVideo.title}`);
+        setTimeout(async () => {
+          // Another tab may have changed the successor during the countdown.
+          if (!stillEnded() || !(await loadQueue(false)) || !stillEnded()) return;
+          if (STATE.currentIndex < 0 || STATE.queue[STATE.currentIndex + 1]?.id !== nextVideo.id)
+            return;
+          playNext();
+        }, 1500);
       });
     };
 
@@ -551,19 +539,27 @@ export default defineContentScript({
       if (!path.startsWith("/post/")) return;
       if (STATE.queue.length === 0) return;
 
+      const queue = STATE.queue;
       const attemptPlay = (retries = 10): void => {
-        if (!STATE.contextValid) return;
+        if (!isActivePage(path, queue)) return;
         const video = document.querySelector("video");
         if (video) {
+          if (video.ended) return;
           video
             .play()
             .then(() => {
               console.log("FP Queue: Auto-play triggered successfully");
             })
             .catch((err) => {
+              if (
+                !isActivePage(path, queue) ||
+                video.ended ||
+                document.querySelector("video") !== video
+              )
+                return;
               console.log("FP Queue: Autoplay blocked, trying play button...", err);
               const playBtn =
-                document.querySelector<HTMLElement>('[class*="play"]') ||
+                document.querySelector<HTMLElement>('button[class*="play"]') ||
                 document.querySelector<HTMLElement>('button[aria-label*="play"]') ||
                 document.querySelector<HTMLElement>(".vjs-big-play-button") ||
                 document.querySelector<HTMLElement>('[class*="PlayButton"]');
@@ -581,11 +577,12 @@ export default defineContentScript({
 
     // Initialize
     let autoplayInterval: ReturnType<typeof setTimeout>;
-    const init = (): void => {
+    const init = async (): Promise<void> => {
       STATE.contextValid = true;
       createQueuePanel();
-      loadQueue();
+      if (!(await loadQueue())) return;
       startObserver();
+      setupAutoplay();
       autoplayInterval = setInterval(() => {
         if (!STATE.contextValid) {
           clearInterval(autoplayInterval);
