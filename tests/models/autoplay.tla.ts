@@ -10,25 +10,30 @@ let path = "/post/a";
 let target = "";
 let navigation = "";
 let editName = "";
+let revision = 0;
+let start = 0;
 
 export const removeCurrent = () => {
   if (phase !== "playing" || queue[0] !== "a") return;
   queue.shift();
-  currentIndex = 0;
+  currentIndex = -1;
+  revision++;
 };
 
 export const finishVideo = () => {
   if (phase !== "playing") return;
   ended = true;
+  start = ++revision;
   snapshot = queue.slice();
   phase = "reading";
 };
 
 export const edit = (action: "clear" | "removeNext" | "swapNext" | "replay" | "leave") => {
-  if ((phase !== "reading" && phase !== "waiting") || editName || snapshot[0] !== "a") return;
+  if (phase === "playing" || phase === "done" || editName || snapshot[0] !== "a") return;
   editName = action;
   if (action === "replay") ended = false;
-  if (action === "leave") path = "/";
+  else if (action === "leave") path = "/";
+  else revision++;
   if (action === "clear") {
     queue = [];
     currentIndex = -1;
@@ -37,30 +42,46 @@ export const edit = (action: "clear" | "removeNext" | "swapNext" | "replay" | "l
   if (action === "swapNext" && queue.length === 3) queue = ["a", "c", "b"];
 };
 
+const stillEnded = () => contextValid && start === revision && ended && path === "/post/a";
+
 export const resolveRead = (success: boolean) => {
-  if (phase !== "reading") return;
-  if (success) {
+  if (phase !== "reading" && phase !== "rechecking") return;
+  if (!success) contextValid = false;
+  if (contextValid && start === revision) {
     queue = snapshot.slice();
-    currentIndex = 0;
-    // loadQueue(false) also runs checkAutoAdd with a ready title.
-    if (path === "/post/a" && !queue.includes("a")) {
-      queue.push("a");
-      currentIndex = queue.length - 1;
-    }
-  } else {
-    contextValid = false;
+    currentIndex = path === "/post/a" ? queue.indexOf("a") : -1;
   }
-  target = queue[currentIndex + 1] ?? "";
-  phase = target ? "waiting" : "done";
+  const next = currentIndex < 0 ? "" : (queue[currentIndex + 1] ?? "");
+  if (phase === "reading" && stillEnded() && next) {
+    target = next;
+    phase = "waiting";
+    return;
+  }
+  if (phase === "rechecking" && stillEnded() && next === target) {
+    currentIndex++;
+    navigation = next;
+  }
+  target = "";
+  phase = "done";
+};
+
+export const clearInOtherTab = () => {
+  if (phase !== "waiting" || editName) return;
+  editName = "remoteClear";
 };
 
 export const fireTimer = () => {
   if (phase !== "waiting") return;
-  currentIndex = 1;
-  navigation = target;
-  phase = "done";
+  if (!stillEnded()) {
+    phase = "done";
+    target = "";
+    return;
+  }
+  snapshot = editName === "remoteClear" ? [] : queue.slice();
+  phase = "rechecking";
 };
 
+export const failedRecheckStops = () => contextValid || !navigation;
 export const keepsEdit = () => {
   if (editName === "clear") return queue.length === 0;
   if (editName === "removeNext") return !queue.includes("b");

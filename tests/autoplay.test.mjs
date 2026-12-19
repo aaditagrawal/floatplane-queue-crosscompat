@@ -122,6 +122,33 @@ test("a failed refresh cannot schedule the old successor", async () => {
   expect(p.api.STATE.contextValid).toBe(false);
 });
 
+for (const action of ["read failure", "clear", "changed successor"]) {
+  test(`the final storage check stops on ${action}`, async () => {
+    const p = await page();
+    await p.api.loadQueue(false);
+    p.finish();
+    await setImmediate();
+    const read = Promise.withResolvers();
+    p.storage.get = () => read.promise;
+    const snapshot = p.saved();
+    await p.fire(1500);
+    if (action === "read failure") read.reject(new Error("context lost"));
+    if (action === "clear") {
+      p.api.clearQueue();
+      read.resolve(snapshot);
+    }
+    if (action === "changed successor") {
+      read.resolve({ fp_queue: ["a", "c", "b"].map(post), fp_queue_index: 0 });
+    }
+    await setImmediate();
+    expect(p.location.href).toBe("/post/a");
+    expect(p.api.STATE.contextValid).toBe(action !== "read failure");
+    expect(p.api.STATE.queue.map((v) => v.id)).toEqual(
+      action === "clear" ? [] : action === "changed successor" ? ["a", "c", "b"] : ["a", "b", "c"],
+    );
+  });
+}
+
 test("ending a removed post does not append it again", async () => {
   const p = await page();
   p.document.title = "Title A";

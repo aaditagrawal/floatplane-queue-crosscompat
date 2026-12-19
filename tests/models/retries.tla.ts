@@ -16,14 +16,17 @@ export const leave = () => {
   path = "/post/b";
 };
 
+// isActivePage: Clear replaces the queue and the new queue is empty.
+const active = () => path === "/post/a" && queue.length > 0;
+
 export const titleReady = () => {
-  if (addedOn) return;
+  if (addedOn || !active()) return;
   addedOn = path;
   queue.push("a");
 };
 
 export const videoReady = () => {
-  if (playedOn) return;
+  if (playedOn || !active()) return;
   playedOn = path;
   playedAfterClear = cleared;
 };
