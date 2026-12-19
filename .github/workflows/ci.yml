@@ -61,6 +61,12 @@ jobs:
       - name: Install
         run: bun install --frozen-lockfile
 
+      - name: Test the queue and playback callbacks
+        run: bun test
+
+      - name: Model-check queue transitions
+        run: bun run verify:queue
+
       - name: Build Chrome
         run: bun run build:chrome
 
